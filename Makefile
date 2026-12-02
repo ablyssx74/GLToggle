@@ -1,5 +1,6 @@
 SHELL := /bin/bash
 TARGET = GLToggle
+UPDATE_TARGET = GLToggleUpdateHelper
 SUMMARY = GLToggle Nvidia\/Mesa Switcher
 DESCRIPTION = Toggles Haiku Mesa and Nebula Drivers  
 AUTHOR = ablyss
@@ -59,12 +60,20 @@ GLToggle.o: VERSION
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
 
+# The download window for a newer version (started by GLToggle a few seconds after it opens)
+$(UPDATE_TARGET): update_helper.cpp update_helper.rdef
+	$(CXX) -std=c++17 -O2 -Wall -I/boot/system/develop/headers/private/interface \
+		-I/boot/system/develop/headers/private/shared -o $(UPDATE_TARGET) update_helper.cpp -lbe -lshared -lcurl
+	rc -o update_helper.rsrc update_helper.rdef
+	xres -o $(UPDATE_TARGET) update_helper.rsrc
+	mimeset -f $(UPDATE_TARGET)
+
 clean:
-	rm -f *.o *.rsrc *.version.rdef *.hpkg $(TARGET) 
+	rm -f *.o *.rsrc *.version.rdef *.hpkg $(TARGET) $(UPDATE_TARGET)
 	rm -rf build
 
 
-release: all
+release: all $(UPDATE_TARGET)
 	@[ -n "$(PACKAGE_DIR)" ] || { echo "PACKAGE_DIR is undefined"; exit 1; }
 	rm -rf "./$(PACKAGE_DIR)"
 	mkdir -p $(PACKAGE_DIR)
@@ -73,6 +82,8 @@ release: all
 	mkdir -p $(PACKAGE_DIR)/bin
 	mkdir -p $(PACKAGE_DIR)/data/deskbar/menu/Applications
 	cp $(TARGET) $(PACKAGE_DIR)/apps/$(TARGET)
+	mkdir -p $(PACKAGE_DIR)/data/$(TARGET)
+	cp $(UPDATE_TARGET) $(PACKAGE_DIR)/data/$(TARGET)/$(UPDATE_TARGET)
 	ln -s ../apps/$(TARGET) $(PACKAGE_DIR)/bin/$(TARGET)
 	ln -s ../../../../apps/$(TARGET) $(PACKAGE_DIR)/data/deskbar/menu/Applications/$(TARGET)
 	package create -C $(PACKAGE_DIR) $(TARGET)-$(VERSION)-$(REVISION)-$(ARCH).hpkg	

@@ -29,6 +29,11 @@
 #include <string>
 #include <Notification.h>
 #include <curl/curl.h>
+#include <Entry.h>
+#include <fcntl.h>
+#include <image.h>
+#include <string.h>
+#include <unistd.h>
 
 
 
@@ -48,6 +53,56 @@ namespace AppInfo {
 static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
     ((std::string*)userp)->append((char*)contents, size * nmemb);
     return size * nmemb;
+}
+
+// The download window for a newer version: GLToggleUpdateHelper, next to this program (a build that is not installed) or among
+// the installed data; run as a copy from the cache folder, as the installed one is replaced along with the rest of the package.
+// false: it could not be started.
+static bool StartUpdateHelper(const char* newVersion) {
+    BString helper;
+    const directory_which places[] = { B_USER_DATA_DIRECTORY, B_SYSTEM_DATA_DIRECTORY };
+    image_info image;
+    int32 cookie = 0;
+    while (get_next_image_info(B_CURRENT_TEAM, &cookie, &image) == B_OK) {
+        if (image.type != B_APP_IMAGE)
+            continue;
+        BPath own(image.name), folder;
+        if (own.GetParent(&folder) == B_OK && folder.Append("GLToggleUpdateHelper") == B_OK && BEntry(folder.Path()).Exists())
+            helper = folder.Path();
+        break;
+    }
+    for (directory_which which : places) {
+        BPath path;
+        if (helper.Length() == 0 && find_directory(which, &path) == B_OK && path.Append("GLToggle/GLToggleUpdateHelper") == B_OK
+            && BEntry(path.Path()).Exists())
+            helper = path.Path();
+    }
+    BPath cache;
+    if (helper.Length() == 0 || find_directory(B_USER_CACHE_DIRECTORY, &cache) != B_OK || cache.Append("GLToggle") != B_OK
+        || create_directory(cache.Path(), 0755) != B_OK || cache.Append("GLToggleUpdateHelper") != B_OK
+        || helper.FindFirst('\'') >= 0 || strchr(cache.Path(), '\'') != nullptr)
+        return false;
+    // (an earlier one may still be open: then the copy fails, and that one is the window the user sees)
+    BString copy("cp -a '");
+    copy << helper << "' '" << cache.Path() << "' 2>/dev/null";
+    system(copy.String());
+    if (!BEntry(cache.Path()).Exists())
+        return false;
+    const pid_t child = fork();
+    if (child < 0)
+        return false;
+    if (child == 0) {
+        // on its own: it outlives GLToggle, and holds none of its sockets
+        setsid();
+        const int nothing = open("/dev/null", O_RDWR);
+        for (int fd = 0; fd < 3; fd++)
+            dup2(nothing, fd);
+        for (int fd = 3; fd < 1024; fd++)
+            close(fd);
+        execl(cache.Path(), cache.Path(), newVersion, APP_LOCAL_VERSION, (char*)NULL);
+        _exit(127);
+    }
+    return true;
 }
 
 static int32 BackgroundUpdateChecker(void* data) {
@@ -116,6 +171,11 @@ static int32 BackgroundUpdateChecker(void* data) {
 
 
 			if (remoteFlattened > currentFlattened) {
+			    // The window that downloads it, checks the checksum and installs it; where that cannot be started, the banner
+			    BString newVersion;
+			    newVersion << remMajor << "." << remMinor << "." << remRevision;
+			    if (StartUpdateHelper(newVersion.String()))
+			        return B_OK;
 			    printf("[UpdateChecker] Update found! Sending notification...\n");
 			
 			    BNotification updateAlert(B_INFORMATION_NOTIFICATION);
