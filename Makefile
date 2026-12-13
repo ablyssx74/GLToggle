@@ -20,7 +20,7 @@ PACKAGE_DIR := build/package
 CXX = g++
 CXXFLAGS = -std=c++17 -O3 -Wall
 CXXFLAGS += -DAPP_LOCAL_VERSION=\"$(VERSION)\"
-INCLUDES = 
+INCLUDES = -I/boot/system/develop/headers/private/shared
 ARCH = x86_64
 
 GUI_SRCS = $(TARGET).cpp
@@ -34,7 +34,7 @@ else
 endif
 
 
-LIBS =  -lbe -lcurl
+LIBS =  -lbe -lshared -lcurl
 
 
 .PHONY: all clean 

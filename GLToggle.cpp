@@ -28,6 +28,8 @@
 #include <thread>
 #include <string>
 #include <Notification.h>
+#include <Json.h>
+#include <Message.h>
 #include <curl/curl.h>
 #include <Entry.h>
 #include <fcntl.h>
@@ -297,7 +299,63 @@ static std::set<std::string> InstalledDevPackages()
 }
 
 const char* kUrlGlvnd   = "https://github.com/X547/nvidia-haiku/releases/download/v0.0.1/libglvnd-1.7.0-4-x86_64.hpkg";
-const char* kUrlNebula2 = "https://github.com/ablyssx74/nvidia-haiku/releases/download/v9/nebula-0.0.2-22-x86_64.hpkg";
+
+// Nebula is not pinned: the newest release on GitHub is asked for each time it is installed.
+static const char* const kNebulaLatest = "https://api.github.com/repos/ablyssx74/nvidia-haiku/releases/latest";
+static const char* const kNebulaDownloads = "https://github.com/ablyssx74/nvidia-haiku/releases/download/";
+
+struct NebulaPackage {
+    BString name;    // "nebula-0.0.2-25-x86_64.hpkg"
+    BString url;
+    BString hash;    // SHA-256, as GitHub gives it
+};
+
+// The name, address and checksum go into shell commands: only what a package name, a release address or a checksum
+// is made of is let through.
+static bool OnlyThese(const BString& text, const char* allowed) {
+    return !text.IsEmpty() && strspn(text.String(), allowed) == (size_t)text.Length();
+}
+
+static bool FindLatestNebula(NebulaPackage& package) {
+    std::string answer;
+    long code = 0;
+    CURL* curl = curl_easy_init();
+    if (curl == nullptr) return false;
+    curl_easy_setopt(curl, CURLOPT_URL, kNebulaLatest);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &answer);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "GLToggle/1.0");
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    const CURLcode result = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    if (result != CURLE_OK || code != 200) {
+        fprintf(stderr, "[GLToggle] latest Nebula release: %s, HTTP %ld\n", curl_easy_strerror(result), code);
+        return false;
+    }
+
+    BMessage release, assets, asset;
+    if (BPrivate::BJson::Parse(answer.c_str(), release) != B_OK || release.FindMessage("assets", &assets) != B_OK)
+        return false;
+    for (int32 i = 0; assets.FindMessage(std::to_string(i).c_str(), &asset) == B_OK; i++) {
+        BString name, url, digest;
+        if (asset.FindString("name", &name) != B_OK || asset.FindString("browser_download_url", &url) != B_OK
+            || asset.FindString("digest", &digest) != B_OK) continue;
+        if (!name.StartsWith("nebula-") || !name.EndsWith("-x86_64.hpkg") || !url.StartsWith(kNebulaDownloads)
+            || !digest.StartsWith("sha256:")) continue;
+        digest.Remove(0, 7);
+        digest.ToLower();
+        if (digest.Length() != 64 || !OnlyThese(digest, "0123456789abcdef")) continue;
+        const char* plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-";
+        if (!OnlyThese(name, plain) || !OnlyThese(url, (std::string(plain) + ":/").c_str())) continue;
+        package.name = name;
+        package.url = url;
+        package.hash = digest;
+        return true;
+    }
+    return false;
+}
 
 class DriverToggleWindow : public BWindow {
 public:
@@ -350,7 +408,7 @@ public:
 
 
     ~DriverToggleWindow() {
-        system("rm -f /tmp/libglvnd-1.7.0-4-x86_64.hpkg /tmp/nebula-0.0.2-1.x86_64.hpkg");
+        system("rm -f /tmp/libglvnd-1.7.0-4-x86_64.hpkg /tmp/nebula-*-x86_64.hpkg");
     }
 
 
@@ -557,13 +615,23 @@ private:
         std::set<std::string> develBefore = InstalledDevPackages();
 
         const char* downloadsGlvnd = "/boot/home/Downloads/libglvnd-1.7.0-4-x86_64.hpkg";
-        const char* downloadsNebula = "/boot/home/Downloads/nebula-0.0.2-22-x86_64.hpkg";
 
         const char* tmpGlvnd = "/tmp/libglvnd-1.7.0-4-x86_64.hpkg";
-        const char* tmpNebula = "/tmp/nebula-0.0.2-1.x86_64.hpkg";
 
         const char* hashGlvnd = "0a4dba881e0a3c3f60a82cef84b7668a919569d8d880ee9011855b8539cb355b";
-        const char* hashNebula = "8eeb247bbbcdb1064cfb0687caed0152828bdddbce8c619a1f6a99d7de016303";
+
+        // asked for first: without it nothing on the system is changed
+        _PostProgressUpdate(0.0, "Looking for the latest Nebula release...");
+        NebulaPackage latest;
+        if (!FindLatestNebula(latest)) {
+            _PostTaskFinished("Error: could not find the latest Nebula release on GitHub. Check network link.", true);
+            return;
+        }
+        BString downloadsNebulaPath = BString("/boot/home/Downloads/") << latest.name;
+        BString tmpNebulaPath = BString("/tmp/") << latest.name;
+        const char* downloadsNebula = downloadsNebulaPath.String();
+        const char* tmpNebula = tmpNebulaPath.String();
+        const char* hashNebula = latest.hash.String();
 
         BString activeGlvndPath;
         BString activeNebulaPath;
@@ -603,9 +671,10 @@ private:
             snooze(300000);
         } else {
             unlink(tmpNebula);
-            _PostProgressUpdate(25.0, "Downloading official NVIDIA Nebula kernel package...");
+            BString downloading = BString("Downloading ") << latest.name << "...";
+            _PostProgressUpdate(25.0, downloading.String());
             BString downloadNebulaCmd;
-            downloadNebulaCmd.SetToFormat("curl -L --fail --retry 3 --connect-timeout 15 -o %s %s", tmpNebula, kUrlNebula2);
+            downloadNebulaCmd.SetToFormat("curl -L --fail --retry 3 --connect-timeout 15 -o %s %s", tmpNebula, latest.url.String());
             
             if (system(downloadNebulaCmd.String()) != 0) {
                 _PostTaskFinished("Error: Nebula download failed. Check network link.", true);
@@ -616,7 +685,7 @@ private:
 
         _PostProgressUpdate(15.0, "Verifying cryptographic signatures...");
         if (!_VerifyFileHash(activeGlvndPath.String(), hashGlvnd) || !_VerifyFileHash(activeNebulaPath.String(), hashNebula)) {
-            system("rm -f /tmp/libglvnd-1.7.0-4-x86_64.hpkg /tmp/nebula-0.0.2-1.x86_64.hpkg");
+            system("rm -f /tmp/libglvnd-1.7.0-4-x86_64.hpkg /tmp/nebula-*-x86_64.hpkg");
             _PostTaskFinished("Error: Download verification failed. Package hash is corrupt.", true);
             return;
         }
